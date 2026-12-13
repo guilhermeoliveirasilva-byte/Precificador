@@ -3,9 +3,9 @@ import json
 import math
 import re
 import unicodedata
+import urllib.request
 from datetime import date
 from io import BytesIO
-from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -14,9 +14,14 @@ import streamlit.components.v1 as components
 # =============================================================================
 # CONFIGURAÇÕES INICIAIS E ESTILO (PADRÃO MARCENARIA & DESIGN)
 # =============================================================================
+URL_PLANILHA_PADRAO = (
+    "https://docs.google.com/spreadsheets/d/1V8yuORD09ksHpdKwOrnEuNniK2fYmxZt/"
+    "edit?usp=drive_link&ouid=100851507111179901106&rtpof=true&sd=true"
+)
+
 AREA_CHAPA_PADRAO_M2 = (2750 / 1000.0) * (1850 / 1000.0)  # 5,0875 m²
 
-# Tabela fallback caso o usuário ainda não tenha conectado o Google Sheets
+# Tabela fallback usada apenas se a planilha online estiver inacessível/sem internet
 PRECOS_PADRAO_FALLBACK = [
     {"Material": "Branco TX 2 Faces", "Espessura_mm": 18, "Largura_mm": 1850, "Comprimento_mm": 2750, "Preco_Chapa": 310.0},
     {"Material": "Branco TX 2 Faces", "Espessura_mm": 15, "Largura_mm": 1850, "Comprimento_mm": 2750, "Preco_Chapa": 270.0},
@@ -63,20 +68,24 @@ def converter_para_float(val) -> float:
         return 0.0
 
 
-def converter_link_google_sheets_para_csv(url: str) -> str:
-    """Aceita link comum do Google Sheets ou link já publicado em CSV."""
+def extrair_id_google_sheets(url: str) -> tuple[str | None, str | None]:
     url = (url or "").strip()
-    if not url:
-        return ""
-    if "output=csv" in url or "format=csv" in url:
-        return url
     match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", url)
-    if match:
-        sheet_id = match.group(1)
-        gid_match = re.search(r"gid=(\d+)", url)
-        gid = gid_match.group(1) if gid_match else "0"
-        return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
-    return url
+    if not match:
+        match = re.search(r"[?&]id=([a-zA-Z0-9-_]+)", url)
+    sheet_id = match.group(1) if match else None
+    gid_match = re.search(r"gid=(\d+)", url)
+    gid = gid_match.group(1) if gid_match else None
+    return sheet_id, gid
+
+
+def baixar_bytes_url(url: str, timeout: int = 20) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; MarcenariaPrecificador/1.0)"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
 
 
 def botao_baixar_sem_sair(
@@ -187,12 +196,6 @@ def ler_csv_pecas(uploaded_file) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def carregar_tabela_google_sheets(url_csv: str) -> pd.DataFrame:
-    df = pd.read_csv(url_csv)
-    return padronizar_tabela_precos(df)
-
-
 def padronizar_tabela_precos(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df.columns = [str(c).strip() for c in df.columns]
@@ -219,6 +222,53 @@ def padronizar_tabela_precos(df: pd.DataFrame) -> pd.DataFrame:
     df["Area_Chapa_m2"] = (df["Largura_mm"] / 1000.0) * (df["Comprimento_mm"] / 1000.0)
     df = df[df["Material"] != ""].reset_index(drop=True)
     return df
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def carregar_tabela_google_sheets(url_original: str) -> pd.DataFrame:
+    """
+    Lê tanto Planilhas Google nativas quanto arquivos .xlsx salvos no Google Drive
+    (links com rtpof=true&sd=true), testando CSV e fallback automático para XLSX.
+    """
+    url_original = (url_original or "").strip()
+    sheet_id, gid = extrair_id_google_sheets(url_original)
+
+    tentativas: list[tuple[str, str]] = []
+    if sheet_id:
+        url_csv = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
+        if gid:
+            url_csv += f"&gid={gid}"
+        tentativas.append(("csv", url_csv))
+        tentativas.append(("xlsx", f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=xlsx"))
+        tentativas.append(("xlsx", f"https://drive.google.com/uc?export=download&id={sheet_id}"))
+    else:
+        tentativas.append(("csv", url_original))
+
+    ultimo_erro = None
+    for tipo, url_teste in tentativas:
+        try:
+            raw = baixar_bytes_url(url_teste)
+            inicio = raw[:300].lstrip().lower()
+            if inicio.startswith(b"<!doctype html") or inicio.startswith(b"<html"):
+                raise ValueError(
+                    "O Google retornou página de login/permissão. Verifique se o arquivo está "
+                    "compartilhado como 'Qualquer pessoa com o link pode ver'."
+                )
+            if tipo == "csv":
+                texto = raw.decode("utf-8-sig", errors="replace")
+                primeira = texto.splitlines()[0] if texto.splitlines() else ""
+                sep = ";" if primeira.count(";") > primeira.count(",") else ","
+                df = pd.read_csv(BytesIO(raw), sep=sep, encoding="utf-8-sig")
+            else:
+                df = pd.read_excel(BytesIO(raw))
+            return padronizar_tabela_precos(df)
+        except Exception as e:
+            ultimo_erro = e
+
+    raise ValueError(
+        f"Não foi possível carregar a planilha do Google Drive/Sheets. "
+        f"Confira se ela está com acesso 'Qualquer pessoa com o link pode ver'. Detalhe: {ultimo_erro}"
+    )
 
 
 def sugerir_correspondencia_mdf(
@@ -274,7 +324,6 @@ def calcular_precificacao(
     perda_fator = 1.0 + (params["perda_mdf_pct"] / 100.0)
     modo_chapa_inteira = params["modo_calculo_mdf"] == "Chapas inteiras (rateio por projeto)"
 
-    # 1. Consolidação de chapas por (Material, Espessura_mm) no projeto inteiro
     resumo_chapas = (
         df_pecas.groupby(["Material", "Espessura_mm"], as_index=False)["Area_Total_m2"]
         .sum()
@@ -321,7 +370,6 @@ def calcular_precificacao(
 
     df_chapas_out = pd.DataFrame(linhas_chapas)
 
-    # 2. Rateio de MDF + Fita + Ferragens + Hora-Máquina + Margem por Módulo
     mod_cfg_map = {str(r["Modulo"]): r for _, r in df_modulos_cfg.iterrows()}
     linhas_modulos = []
 
@@ -330,12 +378,10 @@ def calcular_precificacao(
         area_total_mod = float(grupo["Area_Total_m2"].sum())
         qtd_pecas_mod = int(grupo["Quantidade"].sum())
 
-        # Rateio exato de cada material/espessura consumido por este módulo
         for (mat, esp), sub in grupo.groupby(["Material", "Espessura_mm"]):
             area_sub = float(sub["Area_Total_m2"].sum())
             custo_mdf_mod += area_sub * custo_por_m2_efetivo.get((mat, float(esp)), 0.0)
 
-        # Fita de borda estimada por m² (opção 3) — por padrão ignora fundos (<= 9mm)
         if params["ignorar_fita_fundo"]:
             area_fita_base = float(grupo[grupo["Espessura_mm"] > 9.0]["Area_Total_m2"].sum())
         else:
@@ -344,7 +390,6 @@ def calcular_precificacao(
         metros_fita = area_fita_base * params["fator_fita_m_por_m2"]
         custo_fita = metros_fita * params["preco_metro_fita"]
 
-        # Ferragens e Hora-Máquina do módulo
         mcfg = mod_cfg_map.get(str(modulo), {})
         qtd_dobr = int(mcfg.get("Dobradicas", 0))
         qtd_corr = int(mcfg.get("Corredicas_Pares", 0))
@@ -465,26 +510,28 @@ def run_precificador_app():
     )
 
     # -------------------------------------------------------------------------
-    # BARRA LATERAL: PARÂMETROS DA MARCENARIA E TABELA ONLINE DE PREÇOS
+    # BARRA LATERAL: PARÂMETROS DA MARCENARIA E PLANILHA FIXA DE PREÇOS
     # -------------------------------------------------------------------------
     with st.sidebar:
         st.header("⚙️ Parâmetros da Oficina")
 
         st.subheader("1. Tabela de Preços de MDF")
-        url_sheets = st.text_input(
-            "Link da planilha do Google Sheets (pública / CSV)",
-            value=st.session_state.get("pm_url_sheets", ""),
-            placeholder="https://docs.google.com/spreadsheets/d/...",
-            key="pm_url_sheets",
-        )
-        upload_tabela = st.file_uploader(
-            "Ou suba sua planilha Excel (.xlsx) / CSV local",
-            type=["xlsx", "csv"],
-            key="pm_upload_tabela",
-        )
-        if st.button("🔄 Atualizar preços da planilha", use_container_width=True):
+        st.caption("Conectado automaticamente à sua planilha fixa no Google Sheets.")
+        if st.button("🔄 Atualizar preços da planilha agora", use_container_width=True):
             carregar_tabela_google_sheets.clear()
             st.rerun()
+
+        with st.expander("Opções avançadas da planilha (opcional)"):
+            url_sheets = st.text_input(
+                "Link da planilha do Google Sheets",
+                value=st.session_state.get("pm_url_sheets", URL_PLANILHA_PADRAO),
+                key="pm_url_sheets",
+            )
+            upload_tabela = st.file_uploader(
+                "Ou substituir temporariamente por Excel (.xlsx) / CSV local",
+                type=["xlsx", "csv"],
+                key="pm_upload_tabela",
+            )
 
         st.divider()
         st.subheader("2. Chapas e Fita de Borda")
@@ -518,19 +565,13 @@ def run_precificador_app():
         margem_lucro_pct = st.slider("Margem de lucro desejada (%)", 0, 150, 35, 1)
         imposto_taxas_pct = st.slider("Impostos / taxas de cartão (%)", 0, 40, 6, 1)
 
-    # Carrega a tabela de preços de MDF (Google Sheets -> Upload -> Fallback)
+    # Carrega a tabela de preços de MDF (Upload local -> Google Sheets fixo -> Fallback)
     df_precos = pd.DataFrame(PRECOS_PADRAO_FALLBACK)
     df_precos["Area_Chapa_m2"] = (df_precos["Largura_mm"] / 1000.0) * (df_precos["Comprimento_mm"] / 1000.0)
-    origem_tabela = "Tabela padrão interna (edite os preços abaixo ou conecte seu Google Sheets)"
+    origem_tabela = "Tabela padrão interna (fallback)"
+    erro_sheets = None
 
-    if url_sheets.strip():
-        try:
-            url_csv = converter_link_google_sheets_para_csv(url_sheets)
-            df_precos = carregar_tabela_google_sheets(url_csv)
-            origem_tabela = f"Google Sheets conectado ({len(df_precos)} chapas carregadas)"
-        except Exception as e:
-            st.sidebar.error(f"Erro ao ler Google Sheets: {e}")
-    elif upload_tabela is not None:
+    if upload_tabela is not None:
         try:
             if upload_tabela.name.lower().endswith(".xlsx"):
                 df_precos = padronizar_tabela_precos(pd.read_excel(upload_tabela))
@@ -538,9 +579,19 @@ def run_precificador_app():
                 df_precos = padronizar_tabela_precos(pd.read_csv(upload_tabela))
             origem_tabela = f"Planilha local carregada: {upload_tabela.name} ({len(df_precos)} chapas)"
         except Exception as e:
-            st.sidebar.error(f"Erro ao ler planilha local: {e}")
+            erro_sheets = f"Erro ao ler planilha local: {e}"
+    else:
+        url_ativa = (url_sheets or URL_PLANILHA_PADRAO).strip()
+        try:
+            df_precos = carregar_tabela_google_sheets(url_ativa)
+            origem_tabela = f"Planilha Google conectada automaticamente ({len(df_precos)} chapas carregadas)"
+        except Exception as e:
+            erro_sheets = str(e)
 
-    st.info(f"📋 **Base de preços de MDF ativa:** {origem_tabela}")
+    if erro_sheets:
+        st.warning(f"⚠️ {erro_sheets}\n\nUsando tabela de referência interna temporariamente.")
+    else:
+        st.success(f"📋 **Base de preços de MDF ativa:** {origem_tabela}")
 
     # -------------------------------------------------------------------------
     # ETAPA 1: UPLOAD DO CSV DO SKETCHUP
@@ -571,7 +622,7 @@ def run_precificador_app():
     # -------------------------------------------------------------------------
     st.header("2. Materiais e Espessuras encontrados no SketchUp")
     st.caption(
-        "O app cruzou automaticamente cada Material + Espessura do SketchUp com a sua tabela de preços. "
+        "O app cruzou automaticamente cada Material + Espessura do SketchUp com a sua planilha de preços. "
         "Você pode ajustar qualquer preço de chapa diretamente na tabela abaixo."
     )
 
@@ -625,7 +676,6 @@ def run_precificador_app():
 
     linhas_cfg_mod = []
     for _, r in modulos_resumo.iterrows():
-        # Sugestão inicial conservadora de horas baseada na área do módulo (~0.35h por m², mín 1h)
         horas_sug = max(1.0, round(float(r["Area_m2"]) * 0.35, 1))
         linhas_cfg_mod.append(
             {
